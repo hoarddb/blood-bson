@@ -1,0 +1,12 @@
+blood-bson: BSON codec for Blood drivers. Zero deps beyond std.
+Add: blood pkg add github:hoarddb/blood-bson@v0.1.0
+Build: bson.Doc.new(); doc.field_string/i32/i64/f64/bool/binary/oid/datetime/
+null/timestamp/decimal128/doc(name, bytes); doc.field_doc_array(name, Vec<Vec<u8>>);
+doc.field_string_array(name, Vec<str>); bytes = doc.finish().
+Keyed scalar: bson.value_string/i32/i64/f64/bool/oid/datetime/null/timestamp/decimal128.
+Read by name: bson.get_string/get_i64/get_f64/get_bool/get_binary/get_oid/
+get_datetime/get_timestamp/get_decimal128/get_doc(bytes, name) -> Option<_>;
+bson.find(bytes, name) -> Option<(type byte, offset)>;
+bson.binary_array(bytes, name); bson.array_docs(bytes); bson.doc_text(bytes).
+Unknown fields are skipped by type; malformed input -> None/empty, no traps.
+Decimal128 is raw 16 bytes both ways. Regex/JS/code values decode-skip only.

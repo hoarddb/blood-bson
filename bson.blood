@@ -1,0 +1,715 @@
+namespace bson
+
+// A BSON codec, written for drivers that speak BSON on the wire.
+//
+// Encoding builds a document field by field (`Doc`), then `finish` renders
+// the bytes. Decoding is by field-name scan over a document's bytes: unknown
+// fields are skipped by type, so an answer may carry fields the caller does
+// not know. Malformed input yields `.None` (or an empty list), never a trap.
+//
+// Covered BSON types: double, string, embedded document, array, binary,
+// ObjectId, bool, datetime, null, timestamp, int32, int64 and Decimal128
+// (carried as its raw 16 bytes; use `field_decimal128`/`get_decimal128`).
+// Regex, JavaScript and code-with-scope values can be present in decoded
+// documents and are skipped correctly; this codec does not build them.
+
+pub struct Doc {
+    priv body: std.bytes.Bytes,
+}
+
+pub fn Doc.new() -> Doc {
+    Doc { body: std.bytes.Bytes.new() }
+}
+
+priv fn put_name(mut doc: Doc, name: str) {
+    doc.body.push_bytes(std.bytes.of_str(name).view_of())
+    doc.body.push_byte(0u8)
+}
+
+priv fn put_string_value(mut out: std.bytes.Bytes, value: str) {
+    let raw: Vec<u8> = std.bytes.of_str(value)
+    out.push_u32_le((raw.len() + 1).to_u32())
+    out.push_bytes(raw.view_of())
+    out.push_byte(0u8)
+}
+
+pub fn Doc.field_string(mut doc: Doc, name: str, value: str) {
+    doc.body.push_byte(0x02u8)
+    put_name(mut doc, name)
+    put_string_value(mut doc.body, value)
+}
+
+pub fn Doc.field_doc(mut doc: Doc, name: str, value: [u8]) {
+    doc.body.push_byte(0x03u8)
+    put_name(mut doc, name)
+    doc.body.push_bytes(value)
+}
+
+pub fn Doc.field_doc_array(mut doc: Doc, name: str, items: Vec<Vec<u8>>) {
+    doc.body.push_byte(0x04u8)
+    put_name(mut doc, name)
+    let arr: Doc = Doc.new()
+    for i in 0..items.len() {
+        arr.field_doc("${i}", items[i].view_of())
+    }
+    doc.body.push_bytes(arr.finish().view_of())
+}
+
+pub fn Doc.field_string_array(mut doc: Doc, name: str, items: Vec<str>) {
+    doc.body.push_byte(0x04u8)
+    put_name(mut doc, name)
+    let arr: Doc = Doc.new()
+    for i in 0..items.len() {
+        arr.field_string("${i}", items[i].clone())
+    }
+    doc.body.push_bytes(arr.finish().view_of())
+}
+
+pub fn Doc.field_binary(mut doc: Doc, name: str, subtype: u8, value: [u8]) {
+    doc.body.push_byte(0x05u8)
+    put_name(mut doc, name)
+    doc.body.push_u32_le(value.len().to_u32())
+    doc.body.push_byte(subtype)
+    doc.body.push_bytes(value)
+}
+
+// `value` is the 12 raw ObjectId bytes.
+pub fn Doc.field_oid(mut doc: Doc, name: str, value: [u8]) {
+    doc.body.push_byte(0x07u8)
+    put_name(mut doc, name)
+    doc.body.push_bytes(value)
+}
+
+pub fn Doc.field_bool(mut doc: Doc, name: str, value: bool) {
+    doc.body.push_byte(0x08u8)
+    put_name(mut doc, name)
+    doc.body.push_byte(if value { 1u8 } else { 0u8 })
+}
+
+// Milliseconds since the Unix epoch.
+pub fn Doc.field_datetime(mut doc: Doc, name: str, millis: i64) {
+    doc.body.push_byte(0x09u8)
+    put_name(mut doc, name)
+    doc.body.push_u64_le(millis.to_u64())
+}
+
+pub fn Doc.field_null(mut doc: Doc, name: str) {
+    doc.body.push_byte(0x0au8)
+    put_name(mut doc, name)
+}
+
+pub fn Doc.field_i32(mut doc: Doc, name: str, value: i32) {
+    doc.body.push_byte(0x10u8)
+    put_name(mut doc, name)
+    doc.body.push_u32_le(value.to_u32())
+}
+
+// BSON timestamp: seconds (`time`) and a per-second `increment`, both u32.
+pub fn Doc.field_timestamp(mut doc: Doc, name: str, time: u32, increment: u32) {
+    doc.body.push_byte(0x11u8)
+    put_name(mut doc, name)
+    doc.body.push_u32_le(increment)
+    doc.body.push_u32_le(time)
+}
+
+pub fn Doc.field_i64(mut doc: Doc, name: str, value: i64) {
+    doc.body.push_byte(0x12u8)
+    put_name(mut doc, name)
+    doc.body.push_u64_le(value.to_u64())
+}
+
+// `value` is the 16 raw Decimal128 bytes, exactly as they appear on the wire.
+pub fn Doc.field_decimal128(mut doc: Doc, name: str, value: [u8]) {
+    doc.body.push_byte(0x13u8)
+    put_name(mut doc, name)
+    doc.body.push_bytes(value)
+}
+
+pub fn Doc.field_f64(mut doc: Doc, name: str, value: f64) {
+    doc.body.push_byte(0x01u8)
+    put_name(mut doc, name)
+    doc.body.push_u64_le(value.to_bits())
+}
+
+pub fn Doc.finish(move doc: Doc) -> Vec<u8> {
+    let total: u64 = doc.body.len() + 5
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_u32_le(total.to_u32())
+    out.push_bytes(doc.body.view_of())
+    out.push_byte(0u8)
+    out.into_vec()
+}
+
+// Typed scalar value for a keyed field: one BSON type byte, then the value bytes.
+pub fn value_string(value: str) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte(0x02u8)
+    put_string_value(mut out, value)
+    out.into_vec()
+}
+
+pub fn value_oid(value: [u8]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte(0x07u8)
+    out.push_bytes(value)
+    out.into_vec()
+}
+
+pub fn value_bool(value: bool) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte(0x08u8)
+    out.push_byte(if value { 1u8 } else { 0u8 })
+    out.into_vec()
+}
+
+pub fn value_datetime(millis: i64) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte(0x09u8)
+    out.push_u64_le(millis.to_u64())
+    out.into_vec()
+}
+
+pub fn value_null() -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte(0x0au8)
+    out.into_vec()
+}
+
+pub fn value_i32(value: i32) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte(0x10u8)
+    out.push_u32_le(value.to_u32())
+    out.into_vec()
+}
+
+pub fn value_timestamp(time: u32, increment: u32) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte(0x11u8)
+    out.push_u32_le(increment)
+    out.push_u32_le(time)
+    out.into_vec()
+}
+
+pub fn value_i64(value: i64) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte(0x12u8)
+    out.push_u64_le(value.to_u64())
+    out.into_vec()
+}
+
+pub fn value_decimal128(value: [u8]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte(0x13u8)
+    out.push_bytes(value)
+    out.into_vec()
+}
+
+pub fn value_f64(value: f64) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte(0x01u8)
+    out.push_u64_le(value.to_bits())
+    out.into_vec()
+}
+
+// ---- decoding ----
+
+priv fn doc_total(bytes: [u8]) -> u64 {
+    if bytes.len() < 5 {
+        return 0
+    }
+    let n: i64 = std.bytes.load_i32_le(bytes, 0).to_i64()
+    if n < 5 || n.to_u64() > bytes.len() {
+        return 0
+    }
+    n.to_u64()
+}
+
+// Offset just past the NUL terminator at or after `at`, or `limit + 1` if none.
+priv fn cstring_end(bytes: [u8], at: u64, limit: u64) -> u64 {
+    let pos: u64 = at
+    while pos < limit && bytes[pos] != 0u8 {
+        pos = pos + 1
+    }
+    if pos >= limit {
+        return limit + 1
+    }
+    pos + 1
+}
+
+priv fn skip_value(bytes: [u8], typ: u8, at: u64) -> u64 {
+    let limit: u64 = bytes.len()
+    match typ {
+        0x01 => at + 8,
+        0x02 | 0x0d | 0x0e => {
+            if at + 4 > limit {
+                return limit + 1
+            }
+            let n: i64 = std.bytes.load_i32_le(bytes, at).to_i64()
+            if n < 1 {
+                return limit + 1
+            }
+            at + 4 + n.to_u64()
+        }
+        0x03 | 0x04 | 0x0f => {
+            if at + 4 > limit {
+                return limit + 1
+            }
+            let n: i64 = std.bytes.load_i32_le(bytes, at).to_i64()
+            if n < 5 {
+                return limit + 1
+            }
+            at + n.to_u64()
+        }
+        0x05 => {
+            if at + 5 > limit {
+                return limit + 1
+            }
+            let n: i64 = std.bytes.load_i32_le(bytes, at).to_i64()
+            if n < 0 {
+                return limit + 1
+            }
+            at + 5 + n.to_u64()
+        }
+        0x07 => at + 12,
+        0x08 => at + 1,
+        0x09 => at + 8,
+        0x0a => at,
+        0x0b => {
+            let after_pattern: u64 = cstring_end(bytes, at, limit)
+            if after_pattern > limit {
+                return limit + 1
+            }
+            cstring_end(bytes, after_pattern, limit)
+        }
+        0x06 => at,
+        0x10 => at + 4,
+        0x11 => at + 8,
+        0x12 => at + 8,
+        0x13 => at + 16,
+        0xff => at,
+        0x7f => at,
+        _ => limit + 1,
+    }
+}
+
+// Finds `name` in a BSON document; returns (type byte, offset of the value).
+pub fn find(bytes: [u8], name: str) -> Option<(u8, u64)> {
+    let total: u64 = doc_total(bytes)
+    if total == 0 {
+        return .None
+    }
+    let name_bytes: Vec<u8> = std.bytes.of_str(name)
+    let pos: u64 = 4
+    while pos + 1 < total {
+        let typ: u8 = bytes[pos]
+        if typ == 0u8 {
+            break
+        }
+        let name_at: u64 = pos + 1
+        let end: u64 = name_at
+        while end < total && bytes[end] != 0u8 {
+            end = end + 1
+        }
+        if end >= total {
+            return .None
+        }
+        let value_at: u64 = end + 1
+        let field_name: [u8] = bytes[name_at..end]
+        if field_name.len() == name_bytes.len() && std.bytes.eq(field_name, name_bytes.view_of()) {
+            return .Some((typ, value_at))
+        }
+        pos = skip_value(bytes, typ, value_at)
+        if pos > total {
+            return .None
+        }
+    }
+    .None
+}
+
+pub fn get_string(bytes: [u8], name: str) -> Option<str> {
+    let .Some((typ, at)) = find(bytes, name) else { return .None }
+    if typ != 0x02 || at + 4 > bytes.len() {
+        return .None
+    }
+    let n: i64 = std.bytes.load_i32_le(bytes, at).to_i64()
+    if n < 1 || at + 4 + n.to_u64() > bytes.len() {
+        return .None
+    }
+    let raw: [u8] = bytes[at + 4..at + 4 + n.to_u64() - 1]
+    let text: str = try { std.text.from_utf8(std.slice.to_vec(raw))? } catch { std.Malformed { .. } => return .None }
+    .Some(text)
+}
+
+pub fn get_i64(bytes: [u8], name: str) -> Option<i64> {
+    let .Some((typ, at)) = find(bytes, name) else { return .None }
+    match typ {
+        0x10 => {
+            if at + 4 > bytes.len() { return .None }
+            .Some(std.bytes.load_i32_le(bytes, at).to_i64())
+        }
+        0x12 => {
+            if at + 8 > bytes.len() { return .None }
+            .Some(std.bytes.load_i64_le(bytes, at))
+        }
+        0x01 => {
+            if at + 8 > bytes.len() { return .None }
+            .Some(std.f64.from_bits(std.bytes.load_u64_le(bytes, at)).to_i64())
+        }
+        _ => .None,
+    }
+}
+
+pub fn get_bool(bytes: [u8], name: str) -> Option<bool> {
+    let .Some((typ, at)) = find(bytes, name) else { return .None }
+    if typ != 0x08 || at + 1 > bytes.len() {
+        return .None
+    }
+    .Some(bytes[at] != 0u8)
+}
+
+pub fn get_f64(bytes: [u8], name: str) -> Option<f64> {
+    let .Some((typ, at)) = find(bytes, name) else { return .None }
+    if at + 8 > bytes.len() {
+        return .None
+    }
+    match typ {
+        0x01 => .Some(std.f64.from_bits(std.bytes.load_u64_le(bytes, at))),
+        0x10 => .Some(std.bytes.load_i32_le(bytes, at).to_f64()),
+        0x12 => .Some(std.bytes.load_i64_le(bytes, at).to_f64()),
+        _ => .None,
+    }
+}
+
+// Raw bytes of a binary field (subtype byte skipped).
+pub fn get_binary(bytes: [u8], name: str) -> Option<Vec<u8>> {
+    let .Some((typ, at)) = find(bytes, name) else { return .None }
+    if typ != 0x05 || at + 5 > bytes.len() {
+        return .None
+    }
+    let n: i64 = std.bytes.load_i32_le(bytes, at).to_i64()
+    if n < 0 || at + 5 + n.to_u64() > bytes.len() {
+        return .None
+    }
+    .Some(std.slice.to_vec(bytes[at + 5..at + 5 + n.to_u64()]))
+}
+
+// The 12 raw ObjectId bytes of an ObjectId field.
+pub fn get_oid(bytes: [u8], name: str) -> Option<Vec<u8>> {
+    let .Some((typ, at)) = find(bytes, name) else { return .None }
+    if typ != 0x07 || at + 12 > bytes.len() {
+        return .None
+    }
+    .Some(std.slice.to_vec(bytes[at..at + 12]))
+}
+
+// Milliseconds since the Unix epoch, from a datetime field.
+pub fn get_datetime(bytes: [u8], name: str) -> Option<i64> {
+    let .Some((typ, at)) = find(bytes, name) else { return .None }
+    if typ != 0x09 || at + 8 > bytes.len() {
+        return .None
+    }
+    .Some(std.bytes.load_i64_le(bytes, at))
+}
+
+// (time, increment) from a timestamp field.
+pub fn get_timestamp(bytes: [u8], name: str) -> Option<(u32, u32)> {
+    let .Some((typ, at)) = find(bytes, name) else { return .None }
+    if typ != 0x11 || at + 8 > bytes.len() {
+        return .None
+    }
+    let increment: u32 = std.bytes.load_u32_le(bytes, at)
+    let time: u32 = std.bytes.load_u32_le(bytes, at + 4)
+    .Some((time, increment))
+}
+
+// The 16 raw Decimal128 bytes of a Decimal128 field.
+pub fn get_decimal128(bytes: [u8], name: str) -> Option<Vec<u8>> {
+    let .Some((typ, at)) = find(bytes, name) else { return .None }
+    if typ != 0x13 || at + 16 > bytes.len() {
+        return .None
+    }
+    .Some(std.slice.to_vec(bytes[at..at + 16]))
+}
+
+// Raw bytes of an embedded document or array field.
+pub fn get_doc(bytes: [u8], name: str) -> Option<Vec<u8>> {
+    let .Some((typ, at)) = find(bytes, name) else { return .None }
+    if (typ != 0x03 && typ != 0x04) || at + 4 > bytes.len() {
+        return .None
+    }
+    let n: i64 = std.bytes.load_i32_le(bytes, at).to_i64()
+    if n < 5 || at + n.to_u64() > bytes.len() {
+        return .None
+    }
+    .Some(std.slice.to_vec(bytes[at..at + n.to_u64()]))
+}
+
+// Elements of an array-of-binary field.
+pub fn binary_array(bytes: [u8], name: str) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let .Some(arr) = get_doc(bytes, name) else { return out }
+    if doc_total(arr.view_of()) == 0 {
+        return out
+    }
+    let pos: u64 = 4
+    let total: u64 = doc_total(arr.view_of())
+    while pos + 1 < total {
+        let typ: u8 = arr[pos]
+        if typ == 0u8 {
+            break
+        }
+        let end: u64 = pos + 1
+        while end < total && arr[end] != 0u8 {
+            end = end + 1
+        }
+        if end >= total {
+            break
+        }
+        let at: u64 = end + 1
+        if typ == 0x05 && at + 5 <= arr.len() {
+            let n: i64 = std.bytes.load_i32_le(arr.view_of(), at).to_i64()
+            if n >= 0 && at + 5 + n.to_u64() <= arr.len() {
+                out.push(std.slice.to_vec(arr.view_of()[at + 5..at + 5 + n.to_u64()]))
+            }
+        }
+        pos = skip_value(arr.view_of(), typ, at)
+        if pos > total {
+            break
+        }
+    }
+    out
+}
+
+// Elements of an array-of-documents field, as raw document bytes each.
+pub fn array_docs(bytes: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let total: u64 = doc_total(bytes)
+    if total == 0 {
+        return out
+    }
+    let pos: u64 = 4
+    while pos + 1 < total {
+        let typ: u8 = bytes[pos]
+        if typ == 0u8 {
+            break
+        }
+        let end: u64 = pos + 1
+        while end < total && bytes[end] != 0u8 {
+            end = end + 1
+        }
+        if end >= total {
+            break
+        }
+        let at: u64 = end + 1
+        if typ == 0x03 && at + 4 <= bytes.len() {
+            let n: i64 = std.bytes.load_i32_le(bytes, at).to_i64()
+            if n >= 5 && at + n.to_u64() <= bytes.len() {
+                out.push(std.slice.to_vec(bytes[at..at + n.to_u64()]))
+            }
+        }
+        pos = skip_value(bytes, typ, at)
+        if pos > total {
+            break
+        }
+    }
+    out
+}
+
+priv fn hex_digit(n: u64) -> str {
+    match n {
+        0 => "0",
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        4 => "4",
+        5 => "5",
+        6 => "6",
+        7 => "7",
+        8 => "8",
+        9 => "9",
+        10 => "a",
+        11 => "b",
+        12 => "c",
+        13 => "d",
+        14 => "e",
+        15 => "f",
+        _ => "?",
+    }
+}
+
+priv fn hex_bytes(bytes: [u8]) -> str {
+    let out: str = ""
+    for i in 0..bytes.len() {
+        let b: u64 = bytes[i].to_u64()
+        out.push(hex_digit(b >> 4u64))
+        out.push(hex_digit(b & 15u64))
+    }
+    out
+}
+
+priv fn value_size(typ: u8) -> u64 {
+    match typ {
+        0x01 => 8,
+        0x07 => 12,
+        0x08 => 1,
+        0x09 => 8,
+        0x10 => 4,
+        0x11 => 8,
+        0x12 => 8,
+        0x13 => 16,
+        _ => 0,
+    }
+}
+
+// One-line rendering of a document's fields, for logs and smoke programs.
+pub fn doc_text(bytes: [u8]) -> str {
+    let total: u64 = doc_total(bytes)
+    if total == 0 {
+        return "<bad document>"
+    }
+    let out: str = "{"
+    let pos: u64 = 4
+    let sep: str = ""
+    while pos + 1 < total {
+        let typ: u8 = bytes[pos]
+        if typ == 0u8 {
+            break
+        }
+        let name_at: u64 = pos + 1
+        let end: u64 = name_at
+        while end < total && bytes[end] != 0u8 {
+            end = end + 1
+        }
+        if end >= total {
+            break
+        }
+        let at: u64 = end + 1
+        let fname: str = std.text.from_utf8(std.slice.to_vec(bytes[name_at..end])) ?? "?"
+        let rendered: str = if at + value_size(typ) > bytes.len() {
+            "?"
+        } else {
+            match typ {
+            0x02 => {
+                let slen: i64 = std.bytes.load_i32_le(bytes, at).to_i64()
+                let sval: str = if slen >= 1 && at + 4 + slen.to_u64() <= bytes.len() {
+                    std.text.from_utf8(std.slice.to_vec(bytes[at + 4..at + 4 + slen.to_u64() - 1])) ?? "?"
+                } else {
+                    "?"
+                }
+                "\"${sval}\""
+            }
+            0x10 => "${std.bytes.load_i32_le(bytes, at)}",
+            0x12 => "${std.bytes.load_i64_le(bytes, at)}",
+            0x01 => "${std.f64.from_bits(std.bytes.load_u64_le(bytes, at))}",
+            0x08 => if bytes[at] != 0u8 { "true" } else { "false" },
+            0x07 => "ObjectId(\"${hex_bytes(bytes[at..at + 12])}\")",
+            0x09 => "${std.bytes.load_i64_le(bytes, at)}",
+            0x0a => "null",
+            0x11 => "Timestamp(${std.bytes.load_u32_le(bytes, at + 4)}, ${std.bytes.load_u32_le(bytes, at)})",
+            0x13 => "Decimal128(${hex_bytes(bytes[at..at + 16])})",
+            _ => "<binary or nested>",
+            }
+        }
+        out.push(sep)
+        out.push(fname)
+        out.push(": ")
+        out.push(rendered)
+        sep = ", "
+        pos = skip_value(bytes, typ, at)
+        if pos > total {
+            break
+        }
+    }
+    out.push("}")
+    out
+}
+
+test "spec byte example: hello world" {
+    let doc: Doc = Doc.new()
+    doc.field_string("hello", "world")
+    let bytes: Vec<u8> = doc.finish()
+    assert bytes.len() == 22
+    assert bytes[0] == 0x16u8
+    assert bytes[4] == 0x02u8
+    assert bytes[5] == 0x68u8
+    assert bytes[11] == 0x06u8
+    assert bytes[21] == 0x00u8
+    assert get_string(bytes.view_of(), "hello") == .Some("world")
+}
+
+test "scalar round trip" {
+    let doc: Doc = Doc.new()
+    doc.field_string("name", "ada")
+    doc.field_i64("age", 36)
+    doc.field_i32("level", 3)
+    doc.field_bool("admin", true)
+    doc.field_f64("score", 9.5)
+    doc.field_null("note")
+    let bytes: Vec<u8> = doc.finish()
+    assert get_string(bytes.view_of(), "name") == .Some("ada")
+    assert get_i64(bytes.view_of(), "age") == .Some(36)
+    assert get_i64(bytes.view_of(), "level") == .Some(3)
+    assert get_bool(bytes.view_of(), "admin") == .Some(true)
+    assert get_f64(bytes.view_of(), "score") == .Some(9.5)
+    assert find(bytes.view_of(), "note") == .Some((0x0au8, find(bytes.view_of(), "note").unwrap_or((0u8, 0u64)).1))
+    assert doc_text(bytes.view_of()) == "{name: \"ada\", age: 36, level: 3, admin: true, score: 9.5, note: null}"
+}
+
+test "oid datetime timestamp decimal128 round trip, and fields after them are found" {
+    let oid: Vec<u8> = [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    let dec: Vec<u8> = [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    let doc: Doc = Doc.new()
+    doc.field_oid("_id", oid.view_of())
+    doc.field_decimal128("price", dec.view_of())
+    doc.field_datetime("at", 1700000000000i64)
+    doc.field_timestamp("ts", 1700000000u32, 7u32)
+    doc.field_string("after", "still here")
+    let bytes: Vec<u8> = doc.finish()
+    assert get_oid(bytes.view_of(), "_id") == .Some(oid)
+    assert get_decimal128(bytes.view_of(), "price") == .Some(dec)
+    assert get_datetime(bytes.view_of(), "at") == .Some(1700000000000i64)
+    assert get_timestamp(bytes.view_of(), "ts") == .Some((1700000000u32, 7u32))
+    assert get_string(bytes.view_of(), "after") == .Some("still here")
+    assert doc_text(bytes.view_of()) == "{_id: ObjectId(\"000102030405060708090a0b\"), price: Decimal128(000102030405060708090a0b0c0d0e0f), at: 1700000000000, ts: Timestamp(1700000000, 7), after: \"still here\"}"
+}
+
+test "arrays of documents round trip" {
+    let first: Doc = Doc.new()
+    first.field_i32("n", 1)
+    let second: Doc = Doc.new()
+    second.field_i32("n", 2)
+    let doc: Doc = Doc.new()
+    doc.field_doc_array("items", [first.finish(), second.finish()])
+    let bytes: Vec<u8> = doc.finish()
+    let raw: Vec<u8> = get_doc(bytes.view_of(), "items") ?? []
+    let items: Vec<Vec<u8>> = array_docs(raw.view_of())
+    assert items.len() == 2
+    assert get_i64(items[0].view_of(), "n") == .Some(1)
+    assert get_i64(items[1].view_of(), "n") == .Some(2)
+}
+
+test "malformed input reads as absent, not a trap" {
+    let doc: Doc = Doc.new()
+    doc.field_string("name", "ada")
+    let full: Vec<u8> = doc.finish()
+    let bytes: Vec<u8> = full.slice(0, full.len() - 1)
+    assert get_string(bytes.view_of(), "name") == .None
+    let tiny: Vec<u8> = [1u8, 2, 3]
+    assert get_string(tiny.view_of(), "name") == .None
+    assert doc_text(bytes.view_of()) == "<bad document>"
+}
+
+test "typed scalar values carry their type byte" {
+    assert value_string("x")[0] == 0x02u8
+    assert value_i64(1)[0] == 0x12u8
+    assert value_i32(1)[0] == 0x10u8
+    assert value_f64(1.0)[0] == 0x01u8
+    assert value_bool(true)[0] == 0x08u8
+    assert value_datetime(0)[0] == 0x09u8
+    assert value_null()[0] == 0x0au8
+    assert value_timestamp(1u32, 2u32)[0] == 0x11u8
+    let oid: Vec<u8> = [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    assert value_oid(oid.view_of())[0] == 0x07u8
+    let dec: Vec<u8> = [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    assert value_decimal128(dec.view_of())[0] == 0x13u8
+}
